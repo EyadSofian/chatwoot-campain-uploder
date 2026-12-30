@@ -1,0 +1,72 @@
+<!-- Paste into Chatwoot's DASHBOARD_SCRIPTS installation config after filling in the
+     two constants. Hides the Campaign Uploader dashboard app from everyone else and
+     signs allowed users in. Access itself is enforced by the uploader's server. -->
+<script>
+(function () {
+  var APP_ORIGIN = 'https://YOUR-APP-DOMAIN';
+  var ALLOWED_EMAILS = ['first@example.com', 'second@example.com'];
+
+  function readSession() {
+    try {
+      var match = document.cookie.match(/(?:^|;\s*)cw_d_session_info=([^;]*)/);
+      var info = JSON.parse(decodeURIComponent(match[1]));
+      if (!info['access-token'] || !info.client || !info.uid) return null;
+      return { 'access-token': info['access-token'], client: info.client, uid: info.uid };
+    } catch (_) { return null; }
+  }
+
+  // Resolves to the session of an allowed user, otherwise null. Any failure hides.
+  function allowedSession() {
+    var session = readSession();
+    if (!session) return Promise.resolve(null);
+    return fetch('/api/v1/profile', { headers: session })
+      .then(function (res) { return res.ok ? res.json() : {}; })
+      .then(function (user) {
+        return ALLOWED_EMAILS.indexOf(String(user.email || '').toLowerCase()) >= 0 ? session : null;
+      })
+      .catch(function () { return null; });
+  }
+
+  function isUploader(app) {
+    return (app.content || []).some(function (item) {
+      try { return new URL(item.url).origin === APP_ORIGIN; } catch (_) { return false; }
+    });
+  }
+
+  // Drop the app from the list Chatwoot loads, so its tab is never rendered.
+  var open = XMLHttpRequest.prototype.open;
+  var send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__dashboardApps = String(method).toUpperCase() === 'GET'
+      && /\/api\/v1\/accounts\/\d+\/dashboard_apps\/?(\?|$)/.test(String(url));
+    return open.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    var xhr = this, args = arguments;
+    if (!xhr.__dashboardApps) return send.apply(xhr, args);
+    allowedSession().then(function (session) {
+      if (!session) hideUploader(xhr);
+      send.apply(xhr, args);
+    });
+  };
+  function hideUploader(xhr) {
+    var native = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText').get;
+    var filtered = function () {
+      var text = native.call(xhr);
+      if (xhr.readyState !== 4) return text;
+      try {
+        return JSON.stringify(JSON.parse(text).filter(function (app) { return !isUploader(app); }));
+      } catch (_) { return text; }
+    };
+    Object.defineProperty(xhr, 'responseText', { get: filtered });
+    Object.defineProperty(xhr, 'response', { get: filtered });
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.origin !== APP_ORIGIN || !event.data || event.data.type !== 'campaign-uploader:hello') return;
+    allowedSession().then(function (session) {
+      if (session) event.source.postMessage({ type: 'campaign-uploader:session', session: session }, APP_ORIGIN);
+    });
+  });
+})();
+</script>
