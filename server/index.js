@@ -3,6 +3,7 @@ import https from 'https';
 import http from 'http';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { createAccessControl } from './accessControl.js';
 import { registerJobRoutes } from './jobs.js';
 import { registerBroadcastReporting } from './broadcastReporting.js';
 import { registerReplyRouter } from './replyRouter.js';
@@ -23,13 +24,29 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use('/api/jobs', express.json({ limit: '25mb' }));
-registerJobRoutes(app);
+// Server-to-server routes carry their own credentials and stay above the gate.
 registerBroadcastReporting(app);
-
 app.use('/api/webhooks', express.json({ limit: '2mb' }));
 registerReplyRouter(app);
 startCmrpReplyReconciler();
+
+const access = createAccessControl({
+  chatwootUrl: CHATWOOT_URL,
+  secret: CHATWOOT_API_TOKEN,
+  allowedEmails: process.env.ALLOWED_EMAILS
+});
+app.post('/api/auth/login', express.json({ limit: '10kb' }), access.login);
+
+// Every /api route registered below this line requires an allowlisted session.
+app.use('/api', access.requireAccess);
+
+app.get('/api/app', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(join(__dirname, '../private/app.html'));
+});
+
+app.use('/api/jobs', express.json({ limit: '25mb' }));
+registerJobRoutes(app);
 
 app.use('/api/chatwoot', express.json({ limit: '1mb' }));
 

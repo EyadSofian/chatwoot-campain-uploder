@@ -27,6 +27,7 @@ Required environment variable:
 ```bash
 CHATWOOT_URL=https://chat.engosoft.com
 CHATWOOT_API_TOKEN=your_administrator_access_token
+ALLOWED_EMAILS=first@example.com,second@example.com
 ```
 
 The token must belong to a Chatwoot user with the **Administrator** role on the account
@@ -37,9 +38,8 @@ processed.
 
 The browser never holds this token: the UI has no token field, and `/api/v1/*` requests
 are proxied through the server, which strips any client-supplied credential and injects
-`CHATWOOT_API_TOKEN` itself. Anyone who can reach the deployment can therefore use the
-Chatwoot API through it, so keep the app URL private (or put it behind your own
-authentication).
+`CHATWOOT_API_TOKEN` itself. Access is therefore limited to the users in `ALLOWED_EMAILS`
+(see [Access control](#access-control)).
 
 Optional:
 
@@ -62,6 +62,26 @@ routing for the full campaign window.
 
 `WEBHOOK_SECRET` is optional but recommended. If it is set, add the same value
 to the Chatwoot webhook URL as `?token=...`.
+
+## Access control
+
+Only Chatwoot users whose email is in `ALLOWED_EMAILS` (comma-separated) can load the
+app or call its API. If the variable is missing, nobody can.
+
+- The public page is only a sign-in shell. The app itself and every `/api` route need a
+  12-hour session, except the reply webhook (`WEBHOOK_SECRET`) and
+  `/api/reporting/broadcast` (its own credential).
+- The server verifies identity with Chatwoot, either from the user's existing Chatwoot
+  session or from their Chatwoot email and password. It does not trust the dashboard-app
+  `currentAgent` context, which a browser can forge.
+- Removing an email and redeploying revokes its access immediately. Rotating
+  `CHATWOOT_API_TOKEN` signs everyone out.
+
+Chatwoot has no per-user visibility for Dashboard Apps. To hide the tab from everyone
+else and sign allowed users in automatically, fill in the two constants in
+`chatwoot/dashboard-script.html` and paste the file into the `DASHBOARD_SCRIPTS`
+installation config (Super Admin). That script is only a convenience: access is enforced
+by the server, with or without it.
 
 ## Reply-Based Agent or Team Assignment
 
