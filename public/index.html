@@ -23,9 +23,9 @@ button:disabled{opacity:.6}
 <p id="status" role="status">جاري التحقق من حسابك…</p>
 <form id="login" hidden>
   <h1>تسجيل الدخول</h1>
-  <p>ادخل بحساب Chatwoot بتاعك. التطبيق متاح لأشخاص محددين بس.</p>
+  <p id="instructions">ادخل بحساب Chatwoot بتاعك. التطبيق متاح لأشخاص محددين بس.</p>
   <label>الإيميل<input id="email" type="email" autocomplete="username" dir="ltr" required></label>
-  <label>الباسورد<input id="password" type="password" autocomplete="current-password" dir="ltr" required></label>
+  <label><span id="credential-label">الباسورد</span><input id="credential" type="password" autocomplete="current-password" dir="ltr" required></label>
   <button id="submit">دخول</button>
   <p id="error" role="alert"></p>
 </form>
@@ -34,6 +34,7 @@ button:disabled{opacity:.6}
   const KEY = 'campaignSession';
   const $ = (id) => document.getElementById(id);
   const nativeFetch = window.fetch.bind(window);
+  let loginMode = null;
   let token = null;
   try { token = sessionStorage.getItem(KEY); } catch (_) {}
 
@@ -117,7 +118,8 @@ button:disabled{opacity:.6}
     $('submit').disabled = true;
     $('error').textContent = '';
     try {
-      await login({ email: $('email').value, password: $('password').value });
+      const field = loginMode === 'code' ? 'code' : 'password';
+      await login({ email: $('email').value, [field]: $('credential').value });
     } catch (err) {
       $('error').textContent = err.message;
       $('submit').disabled = false;
@@ -126,12 +128,25 @@ button:disabled{opacity:.6}
 
   (async () => {
     try {
+      const modeResponse = await nativeFetch('/api/auth/mode');
+      if (!modeResponse.ok) throw new Error('تعذر تحميل شاشة الدخول. حدّث الصفحة وحاول تاني.');
+      loginMode = (await modeResponse.json()).mode;
+      if (loginMode === 'code' && window.parent === window) {
+        $('status').textContent = 'افتح تبويب Campaign Uploader من داخل محادثة في Chatwoot عشان تسجل الدخول.';
+        return;
+      }
       if (token && await openApp()) return;
+      if (loginMode === 'code') {
+        $('instructions').textContent = 'ادخل بإيميل الشغل والكود الخاص بيك.';
+        $('credential-label').textContent = 'كود الدخول';
+        return showForm();
+      }
       const session = await requestChatwootSession();
       if (session) return await login({ session });
       showForm();
     } catch (err) {
-      showForm(err.message);
+      if (loginMode === null) $('status').textContent = err.message;
+      else showForm(err.message);
     }
   })();
 })();

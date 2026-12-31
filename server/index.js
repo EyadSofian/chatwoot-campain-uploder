@@ -33,7 +33,12 @@ startCmrpReplyReconciler();
 const access = createAccessControl({
   chatwootUrl: CHATWOOT_URL,
   secret: CHATWOOT_API_TOKEN,
-  allowedEmails: process.env.ALLOWED_EMAILS
+  allowedEmails: process.env.ALLOWED_EMAILS,
+  loginCodeHashes: process.env.CAMPAIGN_LOGIN_CODE_HASHES
+});
+app.get('/api/auth/mode', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ mode: access.usesLoginCodes ? 'code' : 'chatwoot' });
 });
 app.post('/api/auth/login', express.json({ limit: '10kb' }), access.login);
 
@@ -98,7 +103,10 @@ app.all('/api/chatwoot/*', async (req, res) => {
   }
 });
 
-app.use(express.static(join(__dirname, '../public')));
+const publicHeaders = access.usesLoginCodes
+  ? { setHeaders: res => res.setHeader('Content-Security-Policy', `frame-ancestors ${new URL(CHATWOOT_URL).origin}`) }
+  : undefined;
+app.use(express.static(join(__dirname, '../public'), publicHeaders));
 
 // The browser never holds a Chatwoot token. Any credential it sends is dropped
 // here and replaced with the one configured on the server.

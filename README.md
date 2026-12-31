@@ -65,13 +65,21 @@ to the Chatwoot webhook URL as `?token=...`.
 
 ## Access control
 
-Only Chatwoot users whose email is in `ALLOWED_EMAILS` (comma-separated) can load the
-app or call its API. If the variable is missing, nobody can.
+Only users whose email is in `ALLOWED_EMAILS` (comma-separated) can load the app
+or call its API. If the variable is missing, nobody can.
+
+Set `CAMPAIGN_LOGIN_CODE_HASHES` in Railway to enable personal-code sign-in in the
+Chatwoot tab. The value is a JSON object mapping each allowlisted email, lowercased,
+to the hex output of `hashLoginCode(email, code)` in `server/accessControl.js`.
+Generate each code with `randomBytes(12)` and hex-encode it. Keep plaintext codes
+out of source control and share each user’s code privately. Replace a hash and
+redeploy to rotate that code. Changes to configured code hashes invalidate existing
+app sessions. In this mode, sign-in uses the email and code.
 
 - The public page is only a sign-in shell. The app itself and every `/api` route need a
   12-hour session, except the reply webhook (`WEBHOOK_SECRET`) and
   `/api/reporting/broadcast` (its own credential).
-- The server verifies identity with Chatwoot, either from the user's existing Chatwoot
+- Without personal codes configured, the server verifies identity with Chatwoot, either from the user's existing Chatwoot
   session or from their Chatwoot email and password. It does not trust the dashboard-app
   `currentAgent` context, which a browser can forge.
 - Removing an email and redeploying revokes its access immediately. Rotating

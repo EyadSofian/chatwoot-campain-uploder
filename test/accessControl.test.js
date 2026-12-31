@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createSession, parseAllowedEmails, readSession } from '../server/accessControl.js';
+import { createSession, hashLoginCode, parseAllowedEmails, readSession } from '../server/accessControl.js';
 
 const SECRET = 'server-token';
 const ALLOWED = 'allowed@example.com';
@@ -26,7 +26,7 @@ test('sessions reject tampering, another secret, and expiry', () => {
   assert.equal(readSession(token, '', 1), null);
 });
 
-async function startApp(t, allowedEmails) {
+async function startApp(t, allowedEmails, loginCodeHashes) {
   const calls = [];
   const chatwoot = http.createServer(async (req, res) => {
     let raw = '';
@@ -56,7 +56,8 @@ async function startApp(t, allowedEmails) {
   const jobsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'access-'));
   const child = spawn(process.execPath, ['server/index.js'], {
     env: { ...process.env, PORT: port, JOBS_DIR: jobsDir, CHATWOOT_API_TOKEN: SECRET, WEBHOOK_SECRET: 'hook',
-      CHATWOOT_URL: `http://127.0.0.1:${chatwoot.address().port}`, ALLOWED_EMAILS: allowedEmails },
+      CHATWOOT_URL: `http://127.0.0.1:${chatwoot.address().port}`, ALLOWED_EMAILS: allowedEmails,
+      CAMPAIGN_LOGIN_CODE_HASHES: loginCodeHashes },
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   t.after(async () => {
@@ -74,6 +75,7 @@ async function startApp(t, allowedEmails) {
 
 test('only allowlisted users verified by Chatwoot reach the app or its API', async (t) => {
   const { call, login, calls } = await startApp(t, ALLOWED);
+  assert.deepEqual(await (await call('/api/auth/mode')).json(), { mode: 'chatwoot' });
   const session = (uid, token = 'live') => ({ session: { 'access-token': token, client: 'c', uid } });
 
   for (const [url, method] of [['/api/app', 'GET'], ['/API/App', 'GET'], ['/api/jobs', 'GET'], ['/api/jobs/latest', 'GET'],
@@ -105,6 +107,43 @@ test('only allowlisted users verified by Chatwoot reach the app or its API', asy
   }
   const removed = { Authorization: `Bearer ${createSession('removed@example.com', SECRET)}` };
   assert.equal((await call('/api/jobs', { headers: removed })).status, 401);
+});
+
+test('code mode accepts only the personal code for each allowed email', async (t) => {
+  const second = 'second@example.com';
+  const removed = 'removed@example.com';
+  const firstCode = '0A11-22B3-344C-55D6-677E-889F';
+  const secondCode = '0001-1002-2003-3004-4005-5006';
+  const hashes = JSON.stringify(Object.fromEntries([
+    [ALLOWED, firstCode], [second, secondCode], [removed, firstCode],
+  ].map(([email, code]) => [email, hashLoginCode(email, code).toString('hex')])));
+  const { call, login, calls } = await startApp(t, `${ALLOWED},${second}`, hashes);
+  assert.deepEqual(await (await call('/api/auth/mode')).json(), { mode: 'code' });
+  assert.match((await call('/')).headers.get('content-security-policy'), /^frame-ancestors http:\/\/127\.0\.0\.1:\d+$/);
+  for (const body of [
+    { email: ALLOWED, code: secondCode }, { email: second, code: firstCode },
+    { email: removed, code: firstCode }, { email: ALLOWED, code: '123456' },
+    { email: ALLOWED, password: 'right' }, { session: { 'access-token': 'live', client: 'c', uid: ALLOWED } },
+  ]) {
+    assert.equal((await login(body)).status, 403);
+  }
+  assert.deepEqual(calls, [], 'code login does not send credentials to Chatwoot');
+  const passwordModeToken = createSession(ALLOWED, SECRET);
+  assert.equal((await call('/api/app', { headers: { Authorization: `Bearer ${passwordModeToken}` } })).status, 401);
+  for (const [email, code] of [[ALLOWED.toUpperCase(), firstCode.toLowerCase().replaceAll('-', ' ')], [second, secondCode]]) {
+    const res = await login({ email, code });
+    assert.equal(res.status, 200);
+    const { token } = await res.json();
+    assert.equal((await call('/api/app', { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+  }
+});
+
+test('invalid code settings deny access without re-enabling Chatwoot password login', async (t) => {
+  const { call, login, calls } = await startApp(t, ALLOWED, 'invalid config');
+  assert.deepEqual(await (await call('/api/auth/mode')).json(), { mode: 'code' });
+  assert.equal((await login({ email: ALLOWED, password: 'right' })).status, 403);
+  assert.equal((await login({ email: ALLOWED, code: '0A11-22B3-344C-55D6-677E-889F' })).status, 403);
+  assert.deepEqual(calls, []);
 });
 
 test('webhook and reporting keep their own credentials; empty allowlist admits nobody', async (t) => {
