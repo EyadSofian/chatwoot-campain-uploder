@@ -26,7 +26,7 @@ test('sessions reject tampering, another secret, and expiry', () => {
   assert.equal(readSession(token, '', 1), null);
 });
 
-async function startApp(t, allowedEmails, loginCodeHashes) {
+async function startApp(t, allowedEmails, loginCodeHashes, sendLimitsEnabled) {
   const calls = [];
   const chatwoot = http.createServer(async (req, res) => {
     let raw = '';
@@ -57,7 +57,7 @@ async function startApp(t, allowedEmails, loginCodeHashes) {
   const child = spawn(process.execPath, ['server/index.js'], {
     env: { ...process.env, PORT: port, JOBS_DIR: jobsDir, CHATWOOT_API_TOKEN: SECRET, WEBHOOK_SECRET: 'hook',
       CHATWOOT_URL: `http://127.0.0.1:${chatwoot.address().port}`, ALLOWED_EMAILS: allowedEmails,
-      CAMPAIGN_LOGIN_CODE_HASHES: loginCodeHashes },
+      CAMPAIGN_LOGIN_CODE_HASHES: loginCodeHashes, CAMPAIGN_SEND_LIMITS_ENABLED: sendLimitsEnabled },
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   t.after(async () => {
@@ -144,6 +144,30 @@ test('invalid code settings deny access without re-enabling Chatwoot password lo
   assert.equal((await login({ email: ALLOWED, password: 'right' })).status, 403);
   assert.equal((await login({ email: ALLOWED, code: '0A11-22B3-344C-55D6-677E-889F' })).status, 403);
   assert.deepEqual(calls, []);
+});
+
+test('production send limits reject oversized batches and enforce the server send path', async (t) => {
+  const { call, login, calls } = await startApp(t, ALLOWED, undefined, 'true');
+  const signedIn = await login({ email: ALLOWED, password: 'right' });
+  const headers = { Authorization: `Bearer ${(await signedIn.json()).token}`, 'Content-Type': 'application/json' };
+  const quota = await (await call('/api/jobs/quota', { headers })).json();
+  assert.equal(quota.quota.remaining, 300);
+  assert.equal(quota.quota.campaignLimit, 150);
+  const settings = { inboxId: '24', templateName: 'test', labelName: 'quota' };
+  for (const scheduledAt of [undefined, new Date(Date.now() + 10 * 60000).toISOString()]) {
+    const rows = Array.from({ length: 151 }, () => ({ phone_number: '+201000000000' }));
+    const res = await call('/api/jobs/send', {
+      method: 'POST', headers, body: JSON.stringify({ rows, settings, scheduledAt }),
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /150/);
+  }
+  for (const url of ['/api/v1/accounts/2/conversations/1/messages', '/api/v1/accounts/2/conversations/1/messages/2/retry',
+    '/api/v1/accounts/2/campaigns', '/api/v1/accounts/2/conversations']) {
+    assert.equal((await call(url, { method: 'POST', headers, body: '{}' })).status, 403, url);
+  }
+  assert.equal((await call('/api/v1/accounts/2/contacts', { method: 'POST', headers, body: '{}' })).status, 200);
+  assert.ok(calls.every((entry) => !/messages|campaigns|inboxes/.test(entry)));
 });
 
 test('webhook and reporting keep their own credentials; empty allowlist admits nobody', async (t) => {

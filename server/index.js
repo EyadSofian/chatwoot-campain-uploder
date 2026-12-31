@@ -8,6 +8,7 @@ import { registerJobRoutes } from './jobs.js';
 import { registerBroadcastReporting } from './broadcastReporting.js';
 import { registerReplyRouter } from './replyRouter.js';
 import { startCmrpReplyReconciler } from './cmrpReconcile.js';
+import { messageLimitsEnabled } from './messageQuota.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -123,10 +124,34 @@ function buildProxyHeaders(reqHeaders, hostname) {
 // read-merge-write writer (server/campaignAttributeWriter.js). A browser POST of
 // a stale hash would erase attributes owned by other integrations.
 const CONVERSATION_ATTRIBUTE_WRITE = /^\/accounts\/\d+\/conversations\/\d+\/custom_attributes\/?(?:\?|$)/;
+const BROWSER_CHATWOOT_ROUTES = {
+  GET: /^\/accounts\/\d+\/(?:labels|contacts\/(?:search|\d+(?:\/conversations)?)|conversations\/\d+\/messages)\/?$/,
+  POST: /^\/accounts\/\d+\/(?:labels|contacts(?:\/filter|\/\d+\/labels)?|conversations\/\d+\/toggle_priority)\/?$/,
+  PATCH: /^\/accounts\/\d+\/(?:contacts|conversations)\/\d+\/?$/,
+};
+
+if (messageLimitsEnabled) {
+  app.get('/api/v1/profile', async (_req, res) => {
+    try {
+      const upstream = await fetch(`${CHATWOOT_URL}/api/v1/profile`, {
+        headers: { api_access_token: CHATWOOT_API_TOKEN }, redirect: 'error', signal: AbortSignal.timeout(15000),
+      });
+      if (!upstream.ok) return res.status(upstream.status).json({ error: 'Chatwoot profile unavailable' });
+      const profile = await upstream.json();
+      const accounts = (profile.accounts || []).map(({ id, role }) => ({ id, role }));
+      res.json({ accounts });
+    } catch {
+      res.status(502).json({ error: 'Chatwoot profile unavailable' });
+    }
+  });
+}
 
 app.use('/api/v1', (req, res) => {
   if (req.method !== 'GET' && CONVERSATION_ATTRIBUTE_WRITE.test(req.url)) {
     return res.status(403).json({ error: 'Conversation custom attributes can only be written by server jobs' });
+  }
+  if (messageLimitsEnabled && !BROWSER_CHATWOOT_ROUTES[req.method]?.test(req.url.split('?')[0])) {
+    return res.status(403).json({ error: 'الإرسال وإعادة الإرسال من خلال الكامبين على السيرفر بس.' });
   }
   if (!CHATWOOT_API_TOKEN) {
     return res.status(500).json({ error: 'CHATWOOT_API_TOKEN is not configured on the server' });

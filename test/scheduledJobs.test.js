@@ -16,6 +16,7 @@ process.env.JOBS_DIR = jobsDir;
 process.env.CHATWOOT_API_TOKEN = 'test-token';
 process.env.CHATWOOT_URL = 'https://chatwoot.test';
 process.env.SCHEDULER_TICK_MS = '300000';
+process.env.CAMPAIGN_SEND_LIMITS_ENABLED = 'true';
 const { registerJobRoutes, runSchedulerTick } = await import('../server/jobs.js');
 
 const MINUTE = 60 * 1000;
@@ -89,7 +90,7 @@ async function call(method, url, body) {
     const match = pathname.match(pattern);
     if (!match) continue;
     const params = Object.fromEntries(names.map((name, i) => [name, match[i + 1]]));
-    await route.handler({ params, query: {}, body: body || {} }, res);
+    await route.handler({ params, query: {}, body: body || {}, campaignUserEmail: 'signed-in@example.com' }, res);
     return res;
   }
   throw new Error(`no route for ${method} ${url}`);
@@ -130,10 +131,15 @@ const inMinutes = (n) => new Date(Date.now() + n * MINUTE).toISOString();
 
 test('a scheduled send is stored without contacting customers until it is due', async (t) => {
   const requests = stubChatwoot(t);
-  const created = await call('POST', '/api/jobs/send', sendBody(inMinutes(30)));
+  const body = sendBody(inMinutes(30));
+  body.operatorEmail = 'untrusted@example.com';
+  body.rows = Array.from({ length: 150 }, () => body.rows[0]);
+  const created = await call('POST', '/api/jobs/send', body);
   assert.equal(created.statusCode, 202);
   const { job } = created.body;
   assert.equal(job.status, 'scheduled');
+  assert.equal(job.total, 150);
+  assert.equal(job.operatorEmail, 'signed-in@example.com');
 
   await runSchedulerTick(Date.now());
   const stored = (await call('GET', `/api/jobs/${job.id}`)).body.job;

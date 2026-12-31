@@ -195,6 +195,13 @@ For first-reply assignment, use the CSV `cmrp_agent` custom attribute and three 
 
 ## Safe Sending Flow
 
+With `CAMPAIGN_SEND_LIMITS_ENABLED=true`, Campaign Uploader allows up to 150
+messages per campaign and 300 attempts per signed-in email per day, including
+retries. The daily allowance resets at midnight in `Africa/Cairo`. Dry runs and
+skipped recipients use no allowance. Scheduled campaigns draw from the daily
+allowance when they send. Persist `JOBS_DIR` on a shared volume to retain quota
+usage across restarts.
+
 1. Open the app.
 2. Enter your Account ID (the API token comes from the server environment).
 3. Click `Sync Inboxes`.

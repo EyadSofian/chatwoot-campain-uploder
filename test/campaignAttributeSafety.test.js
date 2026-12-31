@@ -11,6 +11,7 @@ import { MAX_ATTRIBUTE_WRITE_ATTEMPTS } from '../server/campaignAttributeWriter.
 const jobsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'uploader-jobs-'));
 await fs.mkdir(path.join(jobsDir, 'jobs'), { recursive: true });
 process.env.JOBS_DIR = jobsDir;
+process.env.CAMPAIGN_SEND_LIMITS_ENABLED = 'true';
 const { sendTemplateForRow, selectFailedSendRows } = await import('../server/jobs.js');
 const { handleChatwootWebhook } = await import('../server/replyRouter.js');
 
@@ -66,12 +67,23 @@ function runtimeFor(settings = {}) {
 
 let jobCounter = 0;
 function newJob() {
-  return { id: `safety-test-${++jobCounter}`, failedRecords: [], sentTrack: [] };
+  return { id: `safety-test-${++jobCounter}`, operatorEmail: 'operator@example.com', failedRecords: [], sentTrack: [] };
 }
 
 function send(runtime = runtimeFor()) {
   return sendTemplateForRow(newJob(), runtime, { name: 'Test', phone_number: PHONE }, CAMPAIGN_KEY);
 }
+
+test('campaigns stop before sending a 151st message, including when they are resumed', async (t) => {
+  const { chatwoot } = setup(t);
+  const runtime = runtimeFor({ duplicateGuard: false });
+  const row = { name: 'Test', phone_number: PHONE };
+  const job = { ...newJob(), campaignQuotaBase: 149 };
+  assert.equal((await sendTemplateForRow(job, runtime, row, CAMPAIGN_KEY)).status, 'sent');
+  const resumed = { ...newJob(), campaignQuotaId: job.id, campaignQuotaBase: 149 };
+  await assert.rejects(() => sendTemplateForRow(resumed, runtime, row, CAMPAIGN_KEY), /150/);
+  assert.equal(chatwoot.requests.filter(item => item.method === 'POST' && item.path.endsWith('/messages')).length, 1);
+});
 
 function assertEveryWriteUsesTheReadJustBeforeIt(chatwoot, conversationId) {
   const writes = chatwoot.requests
