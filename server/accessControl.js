@@ -52,6 +52,7 @@ export function createAccessControl({ chatwootUrl, secret, allowedEmails, loginC
       res.setHeader('X-Campaign-Auth', 'required');
       return res.status(401).json({ error: 'Sign in required' });
     }
+    req.campaignUserEmail = session.email;
     next();
   }
 

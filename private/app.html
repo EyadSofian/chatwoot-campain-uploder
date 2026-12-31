@@ -567,6 +567,7 @@ button.secondary:hover{border-color:var(--line-strong);color:var(--text)}
       <input type="datetime-local" id="scheduledAt">
       <div class="hint">الـ Job بيتحفظ على السيرفر ويبدأ لوحده في الموعد. الـ Preflight للتيمبلت والـ Mapping بيتعمل دلوقتي، ولو السيرفر كان واقف وقت الموعد لأكتر من ساعة الكامبين بتتعلم Missed ومش بتتبعت.</div>
     </div>
+    <p class="hint" id="sendQuotaStatus" role="status" hidden></p>
     <button class="primary" id="sendApiBtn" onclick="sendApiCampaign()" style="width:100%;margin-top:.5rem">
       إرسال/اختبار Template عبر Chatwoot API
     </button>
@@ -841,6 +842,18 @@ function collectServerJobSettings() {
   };
 }
 
+async function refreshMessageQuota() {
+  const element = $('sendQuotaStatus');
+  try {
+    const res = await fetch('/api/jobs/quota', { cache: 'no-store' });
+    if (!res.ok) return;
+    const { quota } = await res.json();
+    if (!quota) return;
+    element.textContent = `متبقي لك النهارده ${quota.remaining} من ${quota.dailyLimit} رسالة. أقصى عدد لكل كامبين أو برودكاست ${quota.campaignLimit} رسالة. التجديد منتصف الليل بتوقيت القاهرة.`;
+    element.hidden = false;
+  } catch (_) {}
+}
+
 async function startServerJob(type) {
   const rows = type === 'send' && $('testMode')?.checked ? csvData.slice(0, 2) : csvData;
   if (!rows.length) { log('ارفع CSV الأول', 'err'); return; }
@@ -893,6 +906,7 @@ async function startServerJob(type) {
     log(`فشل بدء Job على السيرفر: ${err.message}`, 'err');
     setJobStatus(`Start failed: ${err.message}`);
     if (btn) btn.disabled = false;
+    if (type === 'send') refreshMessageQuota();
   }
 }
 
@@ -970,7 +984,7 @@ function updateServerJobUI(job) {
     return;
   }
   setServerJobPollInterval(job.id, 2000);
-  setJobStatus(`${job.type.toUpperCase()} • ${job.status} • ${processed}/${total} • sent/new: ${primary} • skipped/updated: ${secondary} • failed: ${failed}${job.status === 'missed' ? ' • ' + (job.lastError || '') : ''}`);
+  setJobStatus(`${job.type.toUpperCase()} • ${job.status} • ${processed}/${total} • sent/new: ${primary} • skipped/updated: ${secondary} • failed: ${failed}${job.lastError ? ' • ' + job.lastError : ''}`);
   const hasFailed = failed > 0 || (job.failedRecords || []).length > 0;
   const failedBtn = $('serverFailedBtn');
   if (failedBtn) failedBtn.style.display = hasFailed ? 'block' : 'none';
@@ -998,6 +1012,7 @@ function updateServerJobUI(job) {
     $('runBtn').disabled = false;
     $('sendApiBtn').disabled = false;
     refreshJobsList();
+    if (job.type === 'send') refreshMessageQuota();
   }
 }
 
@@ -1613,6 +1628,8 @@ async function retryServerFailedMessages() {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     const result = data.result || {};
     log(`─── انتهت إعادة إرسال السيرفر: ${result.success || 0} نجح، ${result.failed || 0} فشل ───`, result.failed ? 'warn' : 'ok');
+    if (result.limitError) log(result.limitError, 'warn');
+    refreshMessageQuota();
     if (data.job) updateServerJobUI(data.job);
     if (result.failed) {
       showFailedDownloadBtn();
@@ -3516,6 +3533,7 @@ sendApiCampaign = async function() {
 
 document.addEventListener('DOMContentLoaded', () => {
   restoreOperatorName();
+  refreshMessageQuota();
   try {
     const lastJobId = localStorage.getItem('lastCampaignServerJobId');
     if (lastJobId) beginServerJobPolling(lastJobId);

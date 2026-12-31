@@ -27,9 +27,11 @@ import {
 } from './scheduledJobs.js';
 import { CMRP_WORKFLOW_ID, isCmrpWebinarOptedIn } from './cmrpWebinar.js';
 import { findApprovedMetaTemplate } from './metaTemplate.js';
+import { checkCampaignSize, createMessageQuota, MessageQuotaError, messageLimitsEnabled } from './messageQuota.js';
 
 const DATA_DIR = process.env.JOBS_DIR || path.join(process.cwd(), 'data');
 const JOBS_DIR = path.join(DATA_DIR, 'jobs');
+const messageQuota = createMessageQuota(DATA_DIR);
 const TRANSIENT_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 const PERMANENT_WA_ERRORS = new Set([
   131047, 131048, 131049, 131051, 131052, 131053,
@@ -82,6 +84,16 @@ export function registerJobRoutes(app) {
   app.get('/api/jobs/latest', async (_req, res) => {
     const jobs = await listJobs();
     res.json({ job: jobs[0] || null });
+  });
+
+  app.get('/api/jobs/quota', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const quota = messageLimitsEnabled ? await messageQuota.usage(req.campaignUserEmail) : null;
+      res.json({ quota });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   app.get('/api/jobs/:id', async (req, res) => {
@@ -164,6 +176,13 @@ export function registerJobRoutes(app) {
       if (!input?.rows?.length) {
         return res.status(409).json({ error: 'Saved job input is missing. Start a new upload/send job.' });
       }
+      if (job.type === 'send') {
+        job.operatorEmail = req.campaignUserEmail;
+        if (messageLimitsEnabled) {
+          checkCampaignSize(input.rows.length);
+          await messageQuota.checkDaily(job.operatorEmail, input.rows.length);
+        }
+      }
       const reason = job.scheduledAt && ['scheduled', 'missed', 'cancelled'].includes(job.status)
         ? `Scheduled job (${job.scheduledAt}) started manually`
         : 'Queued job started manually';
@@ -208,7 +227,7 @@ export function registerJobRoutes(app) {
       const created = await createJob(input.type || job.type, {
         rows: remaining,
         settings,
-      });
+      }, { email: req.campaignUserEmail, sourceJob: job });
       job.status = ['running', 'queued'].includes(job.status) ? 'interrupted' : job.status;
       job.lastError = `Remaining rows requeued into job ${created.publicJob.id}`;
       job.updatedAt = new Date().toISOString();
@@ -235,7 +254,9 @@ export function registerJobRoutes(app) {
       const rows = selectFailedSendRows(job, input.rows);
       if (!rows.length) return res.status(409).json({ error: 'No failed send rows to retry. Delivery failures use the message retry button.' });
 
-      const created = await createJob('send', { rows, settings: input.settings || {} });
+      const created = await createJob('send', { rows, settings: input.settings || {} }, {
+        email: req.campaignUserEmail, sourceJob: job,
+      });
       job.failedRequeueJobId = created.publicJob.id;
       job.updatedAt = new Date().toISOString();
       await writeJob(job);
@@ -269,7 +290,7 @@ export function registerJobRoutes(app) {
       if (job.type !== 'send') return res.status(400).json({ error: 'Only send jobs can retry failed messages' });
       const config = buildConfig(req.body?.settings || {});
       if (!config.token) return res.status(500).json({ error: MISSING_TOKEN_ERROR });
-      const result = await retryJobDeliveryFailures(job, config);
+      const result = await retryJobDeliveryFailures(job, config, req.campaignUserEmail);
       await writeFailedCsv(job);
       await writeJob(job);
       res.json({ ok: true, result, job });
@@ -289,7 +310,7 @@ export function registerJobRoutes(app) {
 
   app.post('/api/jobs/send', async (req, res) => {
     try {
-      const created = await createJob('send', req.body);
+      const created = await createJob('send', req.body, { email: req.campaignUserEmail });
       res.status(202).json({ job: created.publicJob });
     } catch (err) {
       res.status(err.status || 500).json({ error: err.message });
@@ -344,6 +365,22 @@ async function restoreQueuedJob(job) {
 }
 
 async function startStoredJob(job, input, reason) {
+  if (job.type === 'send' && messageLimitsEnabled) {
+    try {
+      checkCampaignSize(input.rows.length);
+      if (!job.operatorEmail) {
+        throw new MessageQuotaError('الإرسال القديم محتاج مستخدم محدد. شغّل الكامبين يدويًا من حسابك.', 409);
+      }
+    } catch (err) {
+      if (!(err instanceof MessageQuotaError)) throw err;
+      job.status = 'interrupted';
+      job.lastError = err.message;
+      job.updatedAt = new Date().toISOString();
+      await writeJob(job);
+      await logJob(job, err.message, 'warn');
+      return;
+    }
+  }
   const settings = normalizeSettings(input.settings || job.settings || {});
   const config = buildConfig(input.settings || job.settings || {});
   if (!config.token) {
@@ -376,7 +413,7 @@ async function startStoredJob(job, input, reason) {
   await logJob(job, reason || 'Queued job started', 'warn').catch(() => {});
 }
 
-async function createJob(type, body = {}) {
+async function createJob(type, body = {}, { email, sourceJob } = {}) {
   const rows = Array.isArray(body.rows) ? body.rows : [];
   if (!rows.length) {
     const err = new Error('rows are required');
@@ -398,6 +435,11 @@ async function createJob(type, body = {}) {
     err.status = 400;
     throw err;
   }
+  if (type === 'send' && messageLimitsEnabled) {
+    checkCampaignSize(rows.length);
+    if (!email) throw new MessageQuotaError('سجّل الدخول عشان تبدأ الإرسال.', 409);
+    if (!scheduledAt) await messageQuota.checkDaily(email, rows.length);
+  }
 
   const job = {
     id: randomUUID(),
@@ -418,6 +460,13 @@ async function createJob(type, body = {}) {
     queueKey: queueInfo.key,
     queueLabel: queueInfo.label,
     ...(scheduledAt ? { scheduledAt } : {}),
+    ...(type === 'send' ? {
+      operatorEmail: email,
+      ...(sourceJob ? {
+        campaignQuotaId: sourceJob.campaignQuotaId || sourceJob.id,
+        campaignQuotaBase: legacyCampaignSendCount(sourceJob),
+      } : {}),
+    } : {}),
     operatorName: settings.operatorName,
     settings: sanitizeSettings(body.settings || {}),
     stopRequested: false,
@@ -486,9 +535,10 @@ async function runJob(jobId) {
       await logJob(job, 'Job completed successfully', 'ok');
     }
   } catch (err) {
-    job.status = 'failed';
+    job.status = err instanceof MessageQuotaError ? 'stopped' : 'failed';
     job.lastError = err.message;
-    await logJob(job, `Job failed: ${err.message}`, 'error');
+    if (err instanceof MessageQuotaError) await logJob(job, err.message, 'warn');
+    else await logJob(job, `Job failed: ${err.message}`, 'error');
   } finally {
     job.finishedAt = new Date().toISOString();
     job.updatedAt = job.finishedAt;
@@ -541,6 +591,7 @@ async function runUploadJob(job, runtime) {
 
 async function runSendJob(job, runtime) {
   const { rows, settings } = runtime;
+  if (messageLimitsEnabled) await messageQuota.checkDaily(job.operatorEmail);
   const labelName = settings.labelName;
   const templateName = settings.templateName;
   const rate = Math.max(1, Math.min(Number(settings.sendRateLimit || 60), 100));
@@ -561,6 +612,7 @@ async function runSendJob(job, runtime) {
 
   for (let i = 0; i < rows.length; i++) {
     if (runtime.stopRequested || job.stopRequested) break;
+    if (messageLimitsEnabled) await messageQuota.checkDaily(job.operatorEmail);
     const row = rows[i];
     const name = row.name || row.phone_number || `row ${i + 1}`;
     if (settings.optInWorkflowId === CMRP_WORKFLOW_ID && !await isCmrpWebinarOptedIn(row.phone_number)) {
@@ -583,6 +635,7 @@ async function runSendJob(job, runtime) {
         job.counters.errors++;
       }
     } catch (err) {
+      if (err instanceof MessageQuotaError) throw err;
       const code = extractWhatsAppErrorCode(err.message);
       job.processed++;
       job.counters.errors++;
@@ -663,9 +716,15 @@ export async function runSchedulerTick(now = Date.now()) {
 }
 
 function buildConfig(settings) {
+  const accountId = String(settings.accountId || process.env.CHATWOOT_ACCOUNT_ID || '2').trim();
+  if (!/^\d+$/.test(accountId)) {
+    const err = new Error('Chatwoot Account ID must be numeric');
+    err.status = 400;
+    throw err;
+  }
   return {
-    baseUrl: String(settings.chatwootUrl || process.env.CHATWOOT_URL || 'https://chat.engosoft.com').replace(/\/$/, ''),
-    accountId: String(settings.accountId || process.env.CHATWOOT_ACCOUNT_ID || '2'),
+    baseUrl: String(process.env.CHATWOOT_URL || 'https://chat.engosoft.com').replace(/\/$/, ''),
+    accountId,
     // التوكن من الـ environment بس — الواجهة مابقتش تبعت توكن خالص
     token: String(process.env.CHATWOOT_API_TOKEN || '').trim(),
   };
@@ -716,15 +775,16 @@ function normalizeConversationStatus(value) {
 
 function sanitizeSettings(settings) {
   const sanitized = normalizeSettings(settings);
-  sanitized.chatwootUrl = String(settings.chatwootUrl || process.env.CHATWOOT_URL || '').replace(/\/$/, '');
+  sanitized.chatwootUrl = String(process.env.CHATWOOT_URL || '').replace(/\/$/, '');
   sanitized.accountId = String(settings.accountId || process.env.CHATWOOT_ACCOUNT_ID || '2');
   sanitized.apiToken = process.env.CHATWOOT_API_TOKEN ? '***from-env***' : '';
   return sanitized;
 }
 
-async function cwFetch(job, config, pathName, method = 'GET', body, retries = 3) {
+async function cwFetch(job, config, pathName, method = 'GET', body, retries = 3, beforeAttempt) {
   const url = `${config.baseUrl}${pathName}`;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    await beforeAttempt?.();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
@@ -736,6 +796,7 @@ async function cwFetch(job, config, pathName, method = 'GET', body, retries = 3)
         },
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
+        ...(beforeAttempt ? { redirect: 'error' } : {}),
       });
       clearTimeout(timer);
       const text = await res.text();
@@ -763,6 +824,17 @@ async function cwFetch(job, config, pathName, method = 'GET', body, retries = 3)
       throw err;
     }
   }
+}
+
+function legacyCampaignSendCount(job) {
+  return job.campaignQuotaBase ?? (job.operatorEmail ? 0 : Number(job.counters?.sent) || 0);
+}
+
+function sendCampaignMessage(job, config, pathName, body, retries, email = job.operatorEmail) {
+  const beforeAttempt = messageLimitsEnabled
+    ? () => messageQuota.reserve(email, job.campaignQuotaId || job.id, legacyCampaignSendCount(job))
+    : undefined;
+  return cwFetch(job, config, pathName, 'POST', body, retries, beforeAttempt);
 }
 
 function tryJson(text) {
@@ -948,6 +1020,7 @@ async function sendTemplateForRowWithRetry(job, runtime, row, campaignKey, rowIn
   try {
     return await sendTemplateForRow(job, runtime, row, campaignKey);
   } catch (err) {
+    if (err instanceof MessageQuotaError) throw err;
     const code = extractWhatsAppErrorCode(err.message);
     if (PERMANENT_WA_ERRORS.has(code)) {
       recordFailure(job, row, code, err.message, false, { kind: 'send', rowIndex });
@@ -963,6 +1036,7 @@ async function sendTemplateForRowWithRetry(job, runtime, row, campaignKey, rowIn
     try {
       return await sendTemplateForRow(job, runtime, row, campaignKey);
     } catch (retryErr) {
+      if (retryErr instanceof MessageQuotaError) throw retryErr;
       const retryCode = extractWhatsAppErrorCode(retryErr.message) || code;
       recordFailure(job, row, retryCode, retryErr.message, true, { kind: 'send', rowIndex });
       return { status: 'error' };
@@ -1025,7 +1099,7 @@ export async function sendTemplateForRow(job, runtime, row, campaignKey) {
       previousAssignment = await clearConversationAssignment(job, config, conv.id, currentDetails || details);
     }
 
-    r = await cwFetch(job, config, `/api/v1/accounts/${config.accountId}/conversations/${conv.id}/messages`, 'POST', payload, 3);
+    r = await sendCampaignMessage(job, config, `/api/v1/accounts/${config.accountId}/conversations/${conv.id}/messages`, payload, 3);
     if (!r.ok) throw new Error(`Template send failed: HTTP ${r.status} ${JSON.stringify(r.data)}`);
 
     const externalError = r.data?.content_attributes?.external_error || r.data?.external_error || r.data?.message_status_error;
@@ -1395,7 +1469,7 @@ async function checkJobDelivery(job, config) {
   return job.deliveryCheck;
 }
 
-async function retryJobDeliveryFailures(job, config) {
+async function retryJobDeliveryFailures(job, config, email) {
   const failures = Array.isArray(job.deliveryFailures) ? job.deliveryFailures : [];
   if (!failures.length) return { retried: 0, success: 0, failed: 0 };
 
@@ -1411,24 +1485,31 @@ async function retryJobDeliveryFailures(job, config) {
   const remaining = [];
   let success = 0;
   let failed = 0;
+  let limitError = '';
 
   for (let i = 0; i < failures.length; i++) {
     const item = failures[i];
     const row = item.row || {};
     if (i > 0) await sleep(10000);
     try {
-      const r = await cwFetch(
+      const r = await sendCampaignMessage(
         job,
         config,
         `/api/v1/accounts/${config.accountId}/conversations/${item.convId}/messages/${item.msgId}/retry`,
-        'POST',
         undefined,
-        2
+        2,
+        email,
       );
       if (!r.ok) throw new Error(`HTTP ${r.status} ${JSON.stringify(r.data)}`);
       success++;
       await logJob(job, `Retry sent: ${row.name || row.phone_number || item.convId} — message #${item.msgId}`, 'ok');
     } catch (err) {
+      if (err instanceof MessageQuotaError) {
+        limitError = err.message;
+        remaining.push(...failures.slice(i));
+        await logJob(job, limitError, 'warn');
+        break;
+      }
       failed++;
       remaining.push(item);
       recordFailure(job, row, item.code, `retry failed msg=${item.msgId} conv=${item.convId}: ${err.message}`, true);
@@ -1438,9 +1519,10 @@ async function retryJobDeliveryFailures(job, config) {
 
   job.deliveryFailures = remaining;
   job.lastRetry = {
-    retried: failures.length,
+    retried: success + failed,
     success,
     failed,
+    ...(limitError ? { limitError } : {}),
     retriedAt: new Date().toISOString(),
   };
   job.updatedAt = new Date().toISOString();
