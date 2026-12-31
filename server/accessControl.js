@@ -1,7 +1,7 @@
 // Only allowlisted Chatwoot users may load or call the app. Identity is always
 // proven by Chatwoot itself: the dashboard-app postMessage context
 // (currentAgent.email) is browser-supplied and must never be trusted here.
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const DENIED = { error: 'مش مسموح لك تفتح التطبيق ده، أو بيانات الدخول غلط' };
@@ -29,15 +29,24 @@ export function readSession(token, secret, now = Date.now()) {
   }
 }
 
-export function createAccessControl({ chatwootUrl, secret, allowedEmails }) {
+export function createAccessControl({ chatwootUrl, secret, allowedEmails, loginCodeHashes }) {
   const allowed = parseAllowedEmails(allowedEmails);
+  const usesLoginCodes = loginCodeHashes !== undefined;
+  const codeHashes = usesLoginCodes ? parseLoginCodeHashes(loginCodeHashes, allowed) : new Map();
+  const sessionSecret = secret && usesLoginCodes
+    ? createHmac('sha256', secret).update('campaign-uploader-code-session:')
+      .update(JSON.stringify([...codeHashes].sort(([first], [second]) => first.localeCompare(second)))).digest('hex')
+    : secret;
   if (!allowed.size) console.warn('ALLOWED_EMAILS is empty; nobody can open the app.');
+  if (usesLoginCodes && codeHashes.size !== allowed.size) {
+    console.warn('CAMPAIGN_LOGIN_CODE_HASHES is missing a valid code hash for one or more allowed emails.');
+  }
 
   // The allowlist is re-checked per request, so removing an email and
   // redeploying revokes its live sessions too.
   function requireAccess(req, res, next) {
     const token = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-    const session = readSession(token, secret);
+    const session = readSession(token, sessionSecret);
     if (!session || !allowed.has(session.email)) {
       // Distinguishes our 401 from a 401 relayed from Chatwoot.
       res.setHeader('X-Campaign-Auth', 'required');
@@ -51,6 +60,16 @@ export function createAccessControl({ chatwootUrl, secret, allowedEmails }) {
     if (!secret) return res.status(503).json({ error: 'CHATWOOT_API_TOKEN is not configured on the server' });
     try {
       const body = req.body || {};
+      if (usesLoginCodes) {
+        const email = normalizeEmail(body.email);
+        const expected = codeHashes.get(email);
+        const actual = hashLoginCode(email, body.code);
+        if (!expected || !actual || !timingSafeEqual(actual, Buffer.from(expected, 'hex'))) {
+          return res.status(403).json({ error: 'الإيميل أو كود الدخول غير صحيح' });
+        }
+        return res.json({ token: createSession(email, sessionSecret) });
+      }
+
       const result = body.session
         ? await verifyChatwootSession(chatwootUrl, body.session)
         : await verifyPassword(chatwootUrl, allowed, body);
@@ -59,14 +78,34 @@ export function createAccessControl({ chatwootUrl, secret, allowedEmails }) {
       }
       const email = normalizeEmail(result.email);
       if (!allowed.has(email)) return res.status(403).json(DENIED);
-      return res.json({ token: createSession(email, secret) });
+      return res.json({ token: createSession(email, sessionSecret) });
     } catch (err) {
       console.error('[access] Chatwoot verification failed:', err.message);
       return res.status(502).json({ error: 'تعذر التحقق من Chatwoot، حاول تاني بعد شوية' });
     }
   }
 
-  return { login, requireAccess };
+  return { login, requireAccess, usesLoginCodes };
+}
+
+// Codes are generated from 12 random bytes. Grouping and case are display only.
+export function hashLoginCode(email, code) {
+  if (typeof code !== 'string' || code.length > 64) return null;
+  const normalized = code.replace(/[\s-]+/g, '').toLowerCase();
+  if (!/^[0-9a-f]{24}$/.test(normalized)) return null;
+  return createHash('sha256').update(normalizeEmail(email)).update('\0').update(normalized).digest();
+}
+
+function parseLoginCodeHashes(value, allowed) {
+  try {
+    const hashes = Object.entries(JSON.parse(value));
+    return new Map(hashes.filter(([email, hash]) => (
+      allowed.has(email) && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)
+    )));
+  } catch {
+    console.warn('CAMPAIGN_LOGIN_CODE_HASHES must be a JSON object keyed by email.');
+    return new Map();
+  }
 }
 
 async function verifyChatwootSession(baseUrl, session) {
